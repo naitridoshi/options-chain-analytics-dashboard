@@ -865,18 +865,18 @@
     };
   }
 
-  // Money Flow scoring (based on overall money flow: OI * VWAP)
+  // Money Flow scoring (based on intraday money flow: COI * VWAP)
   function computeMoneyFlow(strikes) {
     if (!strikes || strikes.length === 0) return { trend: "NEUTRAL", score: 0, details: [] };
 
     let callVwaps = [];
     let putVwaps = [];
-    let totalCallOi = 0;
-    let totalPutOi = 0;
+    let totalCallCoi = 0;
+    let totalPutCoi = 0;
 
     for (const s of strikes) {
-      const cVwap = s.call_live_avg_price ?? s.call_avg_price ?? s.call_live_ltp ?? s.call_ltp;
-      const pVwap = s.put_live_avg_price ?? s.put_avg_price ?? s.put_live_ltp ?? s.put_ltp;
+      const cVwap = s.call_live_avg_price || s.call_avg_price || s.call_live_ltp || s.call_ltp;
+      const pVwap = s.put_live_avg_price || s.put_avg_price || s.put_live_ltp || s.put_ltp;
       if (cVwap != null && !isNaN(Number(cVwap))) {
         const v = Number(cVwap);
         if (v > 0) callVwaps.push(v);
@@ -886,22 +886,22 @@
         if (v > 0) putVwaps.push(v);
       }
 
-      totalCallOi += Number(s.call_oi || 0);
-      totalPutOi += Number(s.put_oi || 0);
+      totalCallCoi += Number(s.call_oi_change || 0);
+      totalPutCoi += Number(s.put_oi_change || 0);
     }
 
     const avgCallVwap = callVwaps.length > 0 ? callVwaps.reduce((a, b) => a + b, 0) / callVwaps.length : 0;
     const avgPutVwap = putVwaps.length > 0 ? putVwaps.reduce((a, b) => a + b, 0) / putVwaps.length : 0;
 
-    const callMfCr = (totalCallOi * avgCallVwap) / 10000000;
-    const putMfCr = (totalPutOi * avgPutVwap) / 10000000;
+    const callMfCr = (totalCallCoi * avgCallVwap) / 10000000;
+    const putMfCr = (totalPutCoi * avgPutVwap) / 10000000;
 
-    const totalMf = callMfCr + putMfCr;
-    if (totalMf <= 0) return { trend: "NEUTRAL", score: 0, details: [] };
+    const totalAbsMf = Math.abs(callMfCr) + Math.abs(putMfCr);
+    if (totalAbsMf <= 0) return { trend: "NEUTRAL", score: 0, details: [] };
 
     const isBullish = putMfCr > callMfCr;
     const trend = isBullish ? "BULLISH" : "BEARISH";
-    const score = isBullish ? (putMfCr / totalMf) : (callMfCr / totalMf);
+    const score = isBullish ? (Math.abs(putMfCr) / totalAbsMf) : (Math.abs(callMfCr) / totalAbsMf);
 
     return {
       trend,
@@ -909,8 +909,8 @@
       details: [
         { name: "Put Money Flow", value: putMfCr.toFixed(2) + " Cr" },
         { name: "Call Money Flow", value: callMfCr.toFixed(2) + " Cr" },
-        { name: "Put MF %", value: (putMfCr / totalMf * 100).toFixed(1) + "%" },
-        { name: "Call MF %", value: (callMfCr / totalMf * 100).toFixed(1) + "%" },
+        { name: "Put MF %", value: (Math.abs(putMfCr) / totalAbsMf * 100).toFixed(1) + "%" },
+        { name: "Call MF %", value: (Math.abs(callMfCr) / totalAbsMf * 100).toFixed(1) + "%" },
       ],
     };
   }
