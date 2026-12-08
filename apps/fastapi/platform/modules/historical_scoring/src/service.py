@@ -401,8 +401,8 @@ def _compute_money_flow(
 
     call_vwaps: list[float] = []
     put_vwaps: list[float] = []
-    total_call_oi = 0.0
-    total_put_oi = 0.0
+    total_call_coi = 0.0
+    total_put_coi = 0.0
 
     for s in strikes:
         cs = s.get("call_trading_symbol")
@@ -443,24 +443,28 @@ def _compute_money_flow(
                 pass
 
         try:
-            total_call_oi += float(s.get("call_oi") or 0)
-            total_put_oi += float(s.get("put_oi") or 0)
+            total_call_coi += float(s.get("call_oi_change") or 0)
+            total_put_coi += float(s.get("put_oi_change") or 0)
         except (ValueError, TypeError):
             pass
 
     avg_call_vwap = sum(call_vwaps) / len(call_vwaps) if call_vwaps else 0.0
     avg_put_vwap = sum(put_vwaps) / len(put_vwaps) if put_vwaps else 0.0
 
-    call_mf_cr = (total_call_oi * avg_call_vwap) / CR
-    put_mf_cr = (total_put_oi * avg_put_vwap) / CR
+    call_mf_cr = (total_call_coi * avg_call_vwap) / CR
+    put_mf_cr = (total_put_coi * avg_put_vwap) / CR
 
-    total_mf = call_mf_cr + put_mf_cr
-    if total_mf <= 0:
+    total_abs_mf = abs(call_mf_cr) + abs(put_mf_cr)
+    if total_abs_mf <= 0:
         return {"trend": "NEUTRAL", "score": 0.0, "call_mf_cr": 0.0, "put_mf_cr": 0.0}
 
     is_bullish = put_mf_cr > call_mf_cr
     trend = "BULLISH" if is_bullish else "BEARISH"
-    score = (put_mf_cr / total_mf) if is_bullish else (call_mf_cr / total_mf)
+    score = (
+        (abs(put_mf_cr) / total_abs_mf)
+        if is_bullish
+        else (abs(call_mf_cr) / total_abs_mf)
+    )
 
     return {
         "trend": trend,
@@ -991,11 +995,23 @@ class HistoricalScoringService:
             money_flow_intraday_call_cr = (total_call_coi * avg_call_vwap) / CR
             money_flow_intraday_put_cr = (total_put_coi * avg_put_vwap) / CR
 
+            def _strike_vwap(s: dict, side: str) -> float:
+                return float(
+                    s.get(f"{side}_live_avg_price")
+                    or s.get(f"{side}_avg_price")
+                    or s.get(f"{side}_live_ltp")
+                    or s.get(f"{side}_ltp")
+                    or 0.0
+                )
+
             # Support & Resistance rankings (Values in Cr):
-            # - Resistance = Call side (Top 5 strikes by Call OI descending)
+            # - Resistance = Call side (Top 5 strikes by Call Money Flow descending)
             sorted_call_strikes = sorted(
                 kpi_strikes,
-                key=lambda s: float(s.get("call_oi") or 0),
+                key=lambda s: (
+                    float(s.get("call_oi_change") or 0) * _strike_vwap(s, "call")
+                )
+                / CR,
                 reverse=True,
             )[:5]
 
@@ -1004,36 +1020,29 @@ class HistoricalScoringService:
                 strike_price = s.get("strike_price")
                 call_oi = float(s.get("call_oi") or 0)
                 call_coi = float(s.get("call_oi_change") or 0)
-                call_vwap = float(
-                    s.get("call_live_avg_price")
-                    or s.get("call_avg_price")
-                    or s.get("call_live_ltp")
-                    or s.get("call_ltp")
-                    or 0.0
-                )
+                call_vwap = _strike_vwap(s, "call")
                 put_coi = float(s.get("put_oi_change") or 0)
-                put_vwap = float(
-                    s.get("put_live_avg_price")
-                    or s.get("put_avg_price")
-                    or s.get("put_live_ltp")
-                    or s.get("put_ltp")
-                    or 0.0
-                )
+                put_vwap = _strike_vwap(s, "put")
+                call_mf = (call_coi * call_vwap) / CR
+                put_mf = (put_coi * put_vwap) / CR
                 resistances.append(
                     {
                         "level": f"R{idx + 1} - {int(strike_price) if strike_price is not None else '-'}",
                         "strike_price": strike_price,
                         "overall_money_flow": (call_oi * call_vwap) / CR,
-                        "call_money_flow": (call_coi * call_vwap) / CR,
-                        "put_money_flow": (put_coi * put_vwap) / CR,
-                        "today_money_flow": (call_coi * call_vwap) / CR,
+                        "call_money_flow": call_mf,
+                        "put_money_flow": put_mf,
+                        "today_money_flow": call_mf,
                     }
                 )
 
-            # - Support = Put side (Top 5 strikes by Put OI descending)
+            # - Support = Put side (Top 5 strikes by Put Money Flow descending)
             sorted_put_strikes = sorted(
                 kpi_strikes,
-                key=lambda s: float(s.get("put_oi") or 0),
+                key=lambda s: (
+                    float(s.get("put_oi_change") or 0) * _strike_vwap(s, "put")
+                )
+                / CR,
                 reverse=True,
             )[:5]
 
@@ -1042,29 +1051,19 @@ class HistoricalScoringService:
                 strike_price = s.get("strike_price")
                 put_oi = float(s.get("put_oi") or 0)
                 put_coi = float(s.get("put_oi_change") or 0)
-                put_vwap = float(
-                    s.get("put_live_avg_price")
-                    or s.get("put_avg_price")
-                    or s.get("put_live_ltp")
-                    or s.get("put_ltp")
-                    or 0.0
-                )
+                put_vwap = _strike_vwap(s, "put")
                 call_coi = float(s.get("call_oi_change") or 0)
-                call_vwap = float(
-                    s.get("call_live_avg_price")
-                    or s.get("call_avg_price")
-                    or s.get("call_live_ltp")
-                    or s.get("call_ltp")
-                    or 0.0
-                )
+                call_vwap = _strike_vwap(s, "call")
+                put_mf = (put_coi * put_vwap) / CR
+                call_mf = (call_coi * call_vwap) / CR
                 supports.append(
                     {
                         "level": f"S{idx + 1} - {int(strike_price) if strike_price is not None else '-'}",
                         "strike_price": strike_price,
                         "overall_money_flow": (put_oi * put_vwap) / CR,
-                        "put_money_flow": (put_coi * put_vwap) / CR,
-                        "call_money_flow": (call_coi * call_vwap) / CR,
-                        "today_money_flow": (put_coi * put_vwap) / CR,
+                        "put_money_flow": put_mf,
+                        "call_money_flow": call_mf,
+                        "today_money_flow": put_mf,
                     }
                 )
 
