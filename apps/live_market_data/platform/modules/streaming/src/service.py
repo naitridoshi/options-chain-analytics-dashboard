@@ -50,6 +50,7 @@ class UnderlyingSubscription:
     instrument_symbol: str
     symbol: str
     prev_close_spot: float | None
+    prev_close_selection: str | None = None
     market_open_spot: float | None = None
     market_open_captured_at: str | None = None
     weekly_close_spot: float | None = None
@@ -165,10 +166,37 @@ class LiveMarketStreamingService:
         all_symbols: list[str] = []
         collision_symbols: list[str] = []  # Track collisions for logging
 
+        underlying_fyers_symbols = [
+            instrument.fyers_symbol
+            for instrument in instruments
+            if instrument.fyers_symbol
+        ]
+        prev_close_quotes_map: dict[str, dict[str, Decimal | None]] = {}
+        if underlying_fyers_symbols:
+            try:
+                prev_close_quotes_map = (
+                    await FyersClientService.fetch_quotes_batch_with_prev_close(
+                        symbols=underlying_fyers_symbols
+                    )
+                )
+            except Exception as error:
+                logger.warning(
+                    f"Failed to fetch prev_close_price from FYERS quotes during subscription refresh: {error}"
+                )
+
         for instrument in instruments:
             if not instrument.fyers_symbol:
                 continue
-            prev_close_spot = await self._get_previous_close_spot(instrument.symbol)
+            quote = prev_close_quotes_map.get(instrument.fyers_symbol) or {}
+            quote_prev_close = _as_float(quote.get("prev_close"))
+            if quote_prev_close is not None and quote_prev_close != 0:
+                prev_close_spot = quote_prev_close
+                prev_close_selection = "fyers_quote_prev_close"
+            else:
+                prev_close_spot = await self._get_previous_close_spot(instrument.symbol)
+                prev_close_selection = (
+                    "previous_day_snapshot" if prev_close_spot is not None else None
+                )
             market_open_data = await self._get_market_open_data(instrument.symbol)
             weekly_close_data = await self._get_weekly_close_data(instrument.symbol)
             underlying_map[_normalize_symbol_key(instrument.fyers_symbol)] = (
@@ -176,6 +204,7 @@ class LiveMarketStreamingService:
                     instrument_symbol=instrument.symbol,
                     symbol=instrument.fyers_symbol,
                     prev_close_spot=prev_close_spot,
+                    prev_close_selection=prev_close_selection,
                     market_open_spot=market_open_data.get("spot_price"),
                     market_open_captured_at=market_open_data.get("captured_at"),
                     weekly_close_spot=weekly_close_data.get("close_spot"),
@@ -453,6 +482,10 @@ class LiveMarketStreamingService:
                     symbol=underlying_subscription.symbol,
                     spot_price=ltp,
                     prev_close_spot=underlying_subscription.prev_close_spot,
+                    prev_close_selection=underlying_subscription.prev_close_selection,
+                    tick_prev_close=_as_float(message.get("prev_close_price")),
+                    tick_change=_as_float(message.get("ch")),
+                    tick_change_pct=_as_float(message.get("chp")),
                     market_open_spot=underlying_subscription.market_open_spot,
                     market_open_captured_at=underlying_subscription.market_open_captured_at,
                     weekly_close_spot=underlying_subscription.weekly_close_spot,
@@ -869,6 +902,10 @@ def _build_underlying_payload(
     symbol: str,
     spot_price,
     prev_close_spot: float | None,
+    prev_close_selection: str | None = None,
+    tick_prev_close: float | None = None,
+    tick_change: float | None = None,
+    tick_change_pct: float | None = None,
     market_open_spot: float | None = None,
     market_open_captured_at: str | None = None,
     weekly_close_spot: float | None = None,
@@ -878,13 +915,34 @@ def _build_underlying_payload(
 ) -> dict:
     normalized_spot_price = _as_float(spot_price)
     received_at = datetime.now(timezone.utc).isoformat()
+    effective_prev_close = prev_close_spot
+    effective_prev_close_selection = prev_close_selection
     change_from_prev_close = None
     change_pct_from_prev_close = None
-    if normalized_spot_price is not None and prev_close_spot is not None:
-        change_from_prev_close = normalized_spot_price - prev_close_spot
-        if prev_close_spot != 0:
+
+    if tick_prev_close is not None and tick_prev_close != 0:
+        effective_prev_close = tick_prev_close
+        effective_prev_close_selection = "fyers_ws_prev_close"
+        if normalized_spot_price is not None:
+            change_from_prev_close = normalized_spot_price - effective_prev_close
             change_pct_from_prev_close = (
-                change_from_prev_close / prev_close_spot
+                change_from_prev_close / effective_prev_close
+            ) * 100
+    elif (
+        tick_change is not None
+        and tick_change_pct is not None
+        and prev_close_selection != "fyers_quote_prev_close"
+    ):
+        change_from_prev_close = tick_change
+        change_pct_from_prev_close = tick_change_pct
+        if normalized_spot_price is not None:
+            effective_prev_close = normalized_spot_price - tick_change
+        effective_prev_close_selection = "fyers_ws_change"
+    elif normalized_spot_price is not None and effective_prev_close is not None:
+        change_from_prev_close = normalized_spot_price - effective_prev_close
+        if effective_prev_close != 0:
+            change_pct_from_prev_close = (
+                change_from_prev_close / effective_prev_close
             ) * 100
 
     # Calculate today's movement from open
@@ -914,7 +972,8 @@ def _build_underlying_payload(
         "instrument_symbol": instrument_symbol,
         "symbol": symbol,
         "spot_price": normalized_spot_price,
-        "prev_close_spot": prev_close_spot,
+        "prev_close_spot": effective_prev_close,
+        "prev_close_selection": effective_prev_close_selection,
         "change_from_prev_close": change_from_prev_close,
         "change_pct_from_prev_close": change_pct_from_prev_close,
         "source_received_at": received_at,

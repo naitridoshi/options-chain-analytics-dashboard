@@ -120,6 +120,14 @@ class RuntimeDashboardService:
             latest_payload["spot_price"] = live_underlying.get(
                 "spot_price", latest_payload.get("spot_price")
             )
+            if live_underlying.get("prev_close_spot") is not None:
+                latest_payload["prev_close_spot"] = live_underlying.get(
+                    "prev_close_spot"
+                )
+            if live_underlying.get("prev_close_selection") is not None:
+                latest_payload["prev_close_selection"] = live_underlying.get(
+                    "prev_close_selection"
+                )
             if live_underlying.get("change_from_prev_close") is not None:
                 latest_payload["change_from_prev_close"] = live_underlying.get(
                     "change_from_prev_close"
@@ -227,6 +235,10 @@ class RuntimeDashboardService:
                 )
                 if live_underlying.get("prev_close_spot") is not None:
                     latest["prev_close_spot"] = live_underlying.get("prev_close_spot")
+                if live_underlying.get("prev_close_selection") is not None:
+                    latest["prev_close_selection"] = live_underlying.get(
+                        "prev_close_selection"
+                    )
                 if live_underlying.get("change_from_prev_close") is not None:
                     latest["change_from_prev_close"] = live_underlying.get(
                         "change_from_prev_close"

@@ -53,12 +53,16 @@ class RuntimeSnapshotService:
         captured_at: datetime,
         spot_price: Decimal,
         strike_rows: list[dict],
+        prev_close_spot: Decimal | float | None = None,
+        prev_close_selection: str | None = None,
     ) -> None:
         payload = RuntimeSnapshotService.build_runtime_payload(
             instrument=instrument,
             captured_at=captured_at,
             spot_price=spot_price,
             strike_rows=strike_rows,
+            prev_close_spot=prev_close_spot,
+            prev_close_selection=prev_close_selection,
         )
         await RedisOptionChainSnapshotStore.save_intraday_snapshot(
             instrument_symbol=instrument.symbol,
@@ -117,6 +121,8 @@ class RuntimeSnapshotService:
         captured_at: datetime,
         spot_price: Decimal,
         strike_rows: list[dict],
+        prev_close_spot: Decimal | float | None = None,
+        prev_close_selection: str | None = None,
     ) -> RuntimeSnapshotPayload:
         interval_summary_values, strike_summary_values = build_summary_payloads(
             strike_rows
@@ -130,9 +136,11 @@ class RuntimeSnapshotService:
             strike_summary_values, key=lambda x: x["strike_price"]
         )
 
+        normalized_spot = _as_number(spot_price)
+        normalized_prev_close = _as_number(prev_close_spot)
         latest = {
             "captured_at": captured_at.isoformat(),
-            "spot_price": _as_number(spot_price),
+            "spot_price": normalized_spot,
             "call_oi_change_sum": interval_summary_values["call_oi_change_sum"],
             "put_oi_change_sum": interval_summary_values["put_oi_change_sum"],
             "net_oi_change_sum": interval_summary_values["net_oi_change_sum"],
@@ -155,6 +163,19 @@ class RuntimeSnapshotService:
             "atm_pcr": _compute_atm_pcr(strike_summary_values, spot_price),
             "strength_pcr": _compute_strength_pcr(strike_summary_values, spot_price),
         }
+        if normalized_prev_close is not None and normalized_prev_close != 0:
+            latest["prev_close_spot"] = normalized_prev_close
+            latest["prev_close_selection"] = (
+                prev_close_selection or "fyers_quote_prev_close"
+            )
+            if normalized_spot is not None:
+                change_from_prev_close = float(normalized_spot) - float(
+                    normalized_prev_close
+                )
+                latest["change_from_prev_close"] = change_from_prev_close
+                latest["change_pct_from_prev_close"] = (
+                    change_from_prev_close / float(normalized_prev_close)
+                ) * 100
 
         logger.info(
             f"PCR Values Calculated - spot_price: {spot_price} - "
