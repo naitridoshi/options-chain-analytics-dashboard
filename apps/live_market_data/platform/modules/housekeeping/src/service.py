@@ -86,6 +86,7 @@ class LiveMarketHousekeepingService:
             return
 
         instruments = InstrumentCatalogService.get_active_instruments()
+        finalized_count = 0
         for instrument in instruments:
             final_snapshot, selection = await self._resolve_final_snapshot(
                 instrument_symbol=instrument.symbol,
@@ -106,11 +107,17 @@ class LiveMarketHousekeepingService:
                 strike_rows=_inflate_runtime_strikes(strikes),
                 selection=selection,
             )
+            finalized_count += 1
 
-        await RedisRolloverStore.set_marker("finalized", trade_date)
-        logger.info(
-            f"Finalized previous-day snapshot retention - trade_date: {trade_date}"
-        )
+        if finalized_count > 0:
+            await RedisRolloverStore.set_marker("finalized", trade_date)
+            logger.info(
+                f"Finalized previous-day snapshot retention - trade_date: {trade_date} - instruments: {finalized_count}"
+            )
+        else:
+            logger.warning(
+                f"No snapshots available to finalize for trade_date: {trade_date}; skipping finalized marker"
+            )
 
     async def _resolve_final_snapshot(
         self,
@@ -146,8 +153,8 @@ class LiveMarketHousekeepingService:
 
         instruments = InstrumentCatalogService.get_active_instruments()
         for instrument in instruments:
-            trade_dates = await RedisOptionChainSnapshotStore.list_trade_dates(
-                instrument.symbol
+            trade_dates = sorted(
+                await RedisOptionChainSnapshotStore.list_trade_dates(instrument.symbol)
             )
             for trade_date in trade_dates:
                 if trade_date >= current_trade_date:

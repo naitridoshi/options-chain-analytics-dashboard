@@ -108,6 +108,25 @@ class OptionChainSnapshotService:
                 f"No expiry candidates returned by FYERS for {instrument.fyers_symbol}"
             )
 
+        prev_close_spot = None
+        prev_close_selection = None
+        try:
+            quotes_map = await async_retry(
+                FyersClientService.fetch_quotes_batch_with_prev_close,
+                symbols=[instrument.fyers_symbol],
+                max_retries=SNAPSHOT_MAX_RETRIES,
+                base_delay=SNAPSHOT_RETRY_BASE_DELAY_SECONDS,
+            )
+            quote = quotes_map.get(instrument.fyers_symbol) or {}
+            prev_close_val = quote.get("prev_close")
+            if prev_close_val is not None and prev_close_val != 0:
+                prev_close_spot = prev_close_val
+                prev_close_selection = "fyers_quote_prev_close"
+        except Exception as error:
+            logger.warning(
+                f"Failed to fetch prev_close_price from FYERS quotes for {instrument.fyers_symbol}: {error}"
+            )
+
         snapshots_created = 0
         strikes_inserted = 0
 
@@ -144,6 +163,8 @@ class OptionChainSnapshotService:
                     captured_at=captured_at,
                     spot_price=spot_price,
                     strike_rows=expiry_rows,
+                    prev_close_spot=prev_close_spot,
+                    prev_close_selection=prev_close_selection,
                 )
             snapshots_created += 1
             strikes_inserted += len(expiry_rows)

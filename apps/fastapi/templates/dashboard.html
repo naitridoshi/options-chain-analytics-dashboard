@@ -2795,12 +2795,16 @@
       lastLiveUnderlying = {
         spot_price: payload.spot_price ?? lastLiveUnderlying?.spot_price ?? null,
         prev_close_spot: payload.prev_close_spot ?? lastLiveUnderlying?.prev_close_spot ?? null,
+        prev_close_selection: payload.prev_close_selection ?? lastLiveUnderlying?.prev_close_selection ?? null,
+        prev_close_captured_at: payload.prev_close_captured_at ?? lastLiveUnderlying?.prev_close_captured_at ?? null,
         change_from_prev_close: payload.change_from_prev_close ?? lastLiveUnderlying?.change_from_prev_close ?? null,
         change_pct_from_prev_close: payload.change_pct_from_prev_close ?? lastLiveUnderlying?.change_pct_from_prev_close ?? null,
       };
       if (payload.prev_close_spot !== undefined && payload.prev_close_spot !== null) {
         latestPrevCloseSpot = Number(payload.prev_close_spot);
       }
+
+      updatePrevCloseTooltip(lastLiveUnderlying);
 
       const spotValueEl = document.getElementById("liveSpotValue");
       const changeValueEl = document.getElementById("liveChangeValue");
@@ -2913,10 +2917,26 @@
       }
     }
 
-    function updatePrevCloseTooltip(capturedAt) {
+    function updatePrevCloseTooltip(prevCloseInfo) {
       const changeTooltip = document.getElementById("changeTooltip");
       const changePctTooltip = document.getElementById("changePctTooltip");
-      const text = "Reference snapshot: " + formatTooltipTimestamp(capturedAt);
+      let text = "Reference snapshot: --";
+      if (prevCloseInfo && typeof prevCloseInfo === "object") {
+        const sel = prevCloseInfo.prev_close_selection;
+        const val = prevCloseInfo.prev_close_spot;
+        const capturedAt = prevCloseInfo.prev_close_captured_at;
+        if ((sel === "fyers_quote_prev_close" || sel === "fyers_ws_prev_close") && val !== null && val !== undefined) {
+          text = `Prev close: ${fmt2(val)} (FYERS)`;
+        } else if (sel === "fyers_ws_change" && val !== null && val !== undefined) {
+          text = `Prev close: ${fmt2(val)} (FYERS live)`;
+        } else if (capturedAt) {
+          text = "Reference snapshot: " + formatTooltipTimestamp(capturedAt);
+        } else if (val !== null && val !== undefined) {
+          text = `Prev close: ${fmt2(val)} (snapshot)`;
+        }
+      } else if (prevCloseInfo) {
+        text = "Reference snapshot: " + formatTooltipTimestamp(prevCloseInfo);
+      }
       if (changeTooltip) changeTooltip.textContent = text;
       if (changePctTooltip) changePctTooltip.textContent = text;
     }
@@ -3430,6 +3450,8 @@
       lastLiveUnderlying = {
         spot_price: latest && latest.spot_price !== undefined ? latest.spot_price : lastLiveUnderlying?.spot_price ?? null,
         prev_close_spot: latest && latest.prev_close_spot !== undefined ? latest.prev_close_spot : lastLiveUnderlying?.prev_close_spot ?? null,
+        prev_close_selection: latest && latest.prev_close_selection !== undefined ? latest.prev_close_selection : lastLiveUnderlying?.prev_close_selection ?? null,
+        prev_close_captured_at: latest && latest.prev_close_captured_at !== undefined ? latest.prev_close_captured_at : lastLiveUnderlying?.prev_close_captured_at ?? null,
         change_from_prev_close: latest && latest.change_from_prev_close !== undefined ? latest.change_from_prev_close : lastLiveUnderlying?.change_from_prev_close ?? null,
         change_pct_from_prev_close: latest && latest.change_pct_from_prev_close !== undefined ? latest.change_pct_from_prev_close : lastLiveUnderlying?.change_pct_from_prev_close ?? null,
       };
@@ -3447,10 +3469,6 @@
 
       document.getElementById("meta").textContent =
         `Market date: ${data.market_date || "-"} | Captured (IST): ${latest ? toIST(latest.captured_at) : "-"} | Auto-refresh: ${refreshLabel}`;
-
-      const prevCloseSource = latest && latest.prev_close_captured_at
-        ? `Prev close used: ${toIST(latest.prev_close_captured_at)} IST (${latest.prev_close_selection === "exact_close_time" ? "exact market close" : "latest prev market-day snapshot"})`
-        : "Previous market-day close snapshot not available";
 
       const coiPcr = latest ? pcrNumber(latest.coi_pcr_window) : null;
       const atmPcr = latest ? pcrNumber(latest.atm_pcr) : null;
@@ -3485,9 +3503,7 @@
       }
 
       // Update prev close tooltip
-      if (latest && latest.prev_close_captured_at) {
-        updatePrevCloseTooltip(latest.prev_close_captured_at);
-      }
+      updatePrevCloseTooltip(lastLiveUnderlying);
 
       // Update spot KPI values
       const spotEl = document.getElementById("liveSpotValue");
