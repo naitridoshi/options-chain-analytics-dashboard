@@ -352,6 +352,22 @@ async def chart_page(request: Request):
     return HTMLResponse(CHART_TEMPLATE_HTML)
 
 
+@dashboard_route.get("/api/v1/fyers/rate-limit-status")
+async def fyers_rate_limit_status(
+    _: str = Depends(verify_basic_auth),
+):
+    from libs.utils.common.fyers_client.src import FyersClientService
+
+    try:
+        data = await FyersClientService.get_rate_limit_status()
+        return JSONResponse(status_code=200, content={"success": True, "data": data})
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": str(e)},
+        )
+
+
 @dashboard_route.get("/api/v1/dashboard/chart-data")
 async def chart_data(
     symbol: str | None = Query(default=None),

@@ -22,6 +22,8 @@ from libs.utils.db.redis.src.keys import (
     constituent_intraday_snapshot_key,
     constituent_intraday_timeline_key,
     constituent_intraday_trade_dates_key,
+    fyers_daily_api_count_key,
+    fyers_rate_limit_status_key,
     fyers_token_key,
     index_intraday_latest_snapshot_pointer_key,
     index_intraday_snapshot_key,
@@ -728,3 +730,129 @@ class RedisConstituentSnapshotStore:
         client = await redis_client_manager.get_client()
         trade_dates = await client.smembers(constituent_intraday_trade_dates_key())
         return sorted(trade_dates)
+
+
+class RedisFyersRateLimitStore:
+    """Stores FYERS API daily call counts and rate-limit alert status in Redis."""
+
+    _STATUS_TTL_SECONDS = 60 * 60 * 24  # 24 hours
+    _COUNT_TTL_SECONDS = 60 * 60 * 48  # 48 hours
+
+    @classmethod
+    async def increment_api_count(cls, trade_date: str) -> int:
+        client = await redis_client_manager.get_client()
+        key = fyers_daily_api_count_key(trade_date)
+        count = int(await client.incr(key))
+        if count == 1:
+            await client.expire(key, cls._COUNT_TTL_SECONDS)
+        return count
+
+    @classmethod
+    async def get_api_count(cls, trade_date: str) -> int:
+        client = await redis_client_manager.get_client()
+        raw = await client.get(fyers_daily_api_count_key(trade_date))
+        return int(raw) if raw is not None else 0
+
+    @classmethod
+    async def record_rate_limit_hit(
+        cls,
+        *,
+        trade_date: str,
+        error_code: int | None,
+        error_message: str,
+        scope: str,
+        api_path: str,
+        daily_limit: int,
+    ) -> dict[str, Any]:
+        client = await redis_client_manager.get_client()
+        status_key = fyers_rate_limit_status_key()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        existing_raw = await client.get(status_key)
+        existing = json.loads(existing_raw) if existing_raw else {}
+        same_day = existing.get("trade_date") == trade_date
+
+        hit_count = (int(existing.get("hit_count_today", 0)) + 1) if same_day else 1
+        first_hit_at = existing.get("first_hit_at") if same_day else now_iso
+        was_daily = bool(existing.get("is_daily_limit", False)) if same_day else False
+        is_daily = was_daily or scope == "day"
+
+        daily_requests = await cls.get_api_count(trade_date)
+        payload: dict[str, Any] = {
+            "trade_date": trade_date,
+            "error_code": error_code,
+            "error_message": error_message[:400],
+            "scope": "day" if is_daily else scope,
+            "api_path": api_path,
+            "is_daily_limit": is_daily,
+            "hit_count_today": hit_count,
+            "daily_requests_today": daily_requests,
+            "daily_limit": daily_limit,
+            "first_hit_at": first_hit_at,
+            "last_hit_at": now_iso,
+        }
+        await client.set(
+            status_key,
+            json.dumps(payload, separators=(",", ":")),
+            ex=cls._STATUS_TTL_SECONDS,
+        )
+        return payload
+
+    @classmethod
+    async def get_status(
+        cls,
+        *,
+        trade_date: str,
+        daily_limit: int,
+        alert_window_seconds: int = 300,
+    ) -> dict[str, Any]:
+        client = await redis_client_manager.get_client()
+        daily_requests = await cls.get_api_count(trade_date)
+        raw = await client.get(fyers_rate_limit_status_key())
+        data = json.loads(raw) if raw else {}
+
+        if not data or data.get("trade_date") != trade_date:
+            return {
+                "is_rate_limited": False,
+                "is_daily_limit": False,
+                "error_code": None,
+                "error_message": None,
+                "scope": None,
+                "api_path": None,
+                "hit_count_today": 0,
+                "daily_requests_today": daily_requests,
+                "daily_limit": daily_limit,
+                "first_hit_at": None,
+                "last_hit_at": None,
+                "trade_date": trade_date,
+                "alert_window_seconds": alert_window_seconds,
+            }
+
+        is_daily = bool(data.get("is_daily_limit", False))
+        is_recent = False
+        last_hit_at = data.get("last_hit_at")
+        if last_hit_at:
+            try:
+                last_dt = datetime.fromisoformat(last_hit_at)
+                elapsed = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                is_recent = elapsed <= alert_window_seconds
+            except (ValueError, TypeError):
+                is_recent = False
+
+        return {
+            "is_rate_limited": is_daily or is_recent,
+            "is_daily_limit": is_daily,
+            "error_code": data.get("error_code"),
+            "error_message": data.get("error_message"),
+            "scope": data.get("scope"),
+            "api_path": data.get("api_path"),
+            "hit_count_today": int(data.get("hit_count_today", 0)),
+            "daily_requests_today": max(
+                daily_requests, int(data.get("daily_requests_today", 0))
+            ),
+            "daily_limit": daily_limit,
+            "first_hit_at": data.get("first_hit_at"),
+            "last_hit_at": last_hit_at,
+            "trade_date": trade_date,
+            "alert_window_seconds": alert_window_seconds,
+        }

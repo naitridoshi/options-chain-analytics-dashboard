@@ -111,14 +111,12 @@ class OptionChainSnapshotService:
         prev_close_spot = None
         prev_close_selection = None
         try:
-            quotes_map = await async_retry(
-                FyersClientService.fetch_quotes_batch_with_prev_close,
-                symbols=[instrument.fyers_symbol],
+            prev_close_val = await async_retry(
+                FyersClientService.get_cached_prev_close,
+                symbol=instrument.fyers_symbol,
                 max_retries=SNAPSHOT_MAX_RETRIES,
                 base_delay=SNAPSHOT_RETRY_BASE_DELAY_SECONDS,
             )
-            quote = quotes_map.get(instrument.fyers_symbol) or {}
-            prev_close_val = quote.get("prev_close")
             if prev_close_val is not None and prev_close_val != 0:
                 prev_close_spot = prev_close_val
                 prev_close_selection = "fyers_quote_prev_close"

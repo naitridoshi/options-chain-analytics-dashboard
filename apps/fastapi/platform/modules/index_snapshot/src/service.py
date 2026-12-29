@@ -8,12 +8,16 @@ from libs.platform.modules.option_chain_snapshot.src import (
 from libs.utils.common.custom_logger.src import CustomLogger
 from libs.utils.common.fyers_client.src import FyersClientService
 from libs.utils.common.index_catalog.src import IndexCatalogService
-from libs.utils.common.retry_mechanism.src import async_retry
+from libs.utils.common.retry_mechanism.src import (
+    async_retry,
+    is_daily_rate_limit_error,
+)
 from libs.utils.common.runtime_store.src import (
     RuntimeIndexSnapshotService,
     RuntimeScriptSnapshotService,
 )
 from libs.utils.config.src.fyers import (
+    FYERS_QUOTES_BATCH_SIZE,
     SCRIPTS_SNAPSHOT_INTERVAL_SECONDS,
     SNAPSHOT_MAX_RETRIES,
     SNAPSHOT_RETRY_BASE_DELAY_SECONDS,
@@ -39,7 +43,90 @@ class IndexSnapshotService:
     def status(cls) -> dict:
         return asdict(cls._status)
 
-    BATCH_SIZE = 20
+    BATCH_SIZE = FYERS_QUOTES_BATCH_SIZE
+
+    @classmethod
+    async def save_from_quotes_map(
+        cls,
+        *,
+        captured_at: datetime,
+        quotes_map: dict[str, dict[str, Decimal | None]],
+        indices: list | None = None,
+    ) -> dict:
+        indices = (
+            indices if indices is not None else IndexCatalogService.get_active_indices()
+        )
+        matched_count = sum(
+            1
+            for idx in indices
+            if (quotes_map.get(idx.fyers_symbol) or {}).get("ltp") is not None
+        )
+        if not indices or matched_count == 0 or matched_count < len(indices) * 0.5:
+            msg = (
+                f"Skipping index snapshot save to preserve last valid data - "
+                f"matched: {matched_count}/{len(indices)}"
+            )
+            logger.error(msg)
+            cls._status.last_error = msg
+            return {
+                "processed_indices": len(indices),
+                "snapshots_created": 0,
+                "skipped": True,
+            }
+
+        # Fallback: Redis snapshots for any symbols missing API prev_close
+        needs_fallback = any(
+            (quotes_map.get(idx.fyers_symbol) or {}).get("prev_close") is None
+            for idx in indices
+            if (quotes_map.get(idx.fyers_symbol) or {}).get("ltp") is not None
+        )
+        previous_close_map: dict[str, float | None] = {}
+        if needs_fallback:
+            previous_close_map = (
+                await RuntimeIndexSnapshotService.get_previous_close_reference_map(
+                    captured_at_utc=captured_at,
+                )
+            )
+
+        snapshot_rows: list[dict] = []
+        for index in indices:
+            quote = quotes_map.get(index.fyers_symbol, {})
+            ltp = quote.get("ltp")
+            # Primary: API prev_close_price; Fallback: Redis snapshot
+            prev_close = quote.get("prev_close")
+            if prev_close is None:
+                prev_close_raw = previous_close_map.get(index.symbol)
+                if prev_close_raw is not None:
+                    prev_close = Decimal(str(prev_close_raw))
+            change = None
+            change_pct = None
+            if ltp is not None and prev_close is not None:
+                change = ltp - prev_close
+                if prev_close != 0:
+                    change_pct = (change / prev_close) * Decimal("100")
+            snapshot_rows.append(
+                {
+                    "symbol": index.symbol,
+                    "name": index.name or index.symbol,
+                    "category": index.category,
+                    "fyers_symbol": index.fyers_symbol,
+                    "ltp": ltp,
+                    "previous_close": prev_close,
+                    "change": change,
+                    "change_pct": change_pct,
+                }
+            )
+        await RuntimeIndexSnapshotService.save_intraday_snapshot(
+            captured_at=captured_at,
+            index_rows=snapshot_rows,
+        )
+
+        cls._status.last_success_at = datetime.now(timezone.utc).isoformat()
+        cls._status.last_error = None
+        return {
+            "processed_indices": len(indices),
+            "snapshots_created": len(snapshot_rows),
+        }
 
     @classmethod
     async def capture_for_all_active_indices(cls) -> dict:
@@ -70,58 +157,17 @@ class IndexSnapshotService:
                     quotes_map.update(batch_quotes)
                 except Exception as e:
                     logger.warning(f"Failed to fetch index batch: {e}")
+                    if is_daily_rate_limit_error(e):
+                        logger.error(
+                            "FYERS daily rate limit reached; aborting remaining index batches"
+                        )
+                        break
 
-            # Fallback: Redis snapshots for any symbols missing API prev_close
-            needs_fallback = any(
-                q.get("prev_close") is None for q in quotes_map.values()
-            )
-            previous_close_map: dict[str, float | None] = {}
-            if needs_fallback:
-                previous_close_map = (
-                    await RuntimeIndexSnapshotService.get_previous_close_reference_map(
-                        captured_at_utc=captured_at,
-                    )
-                )
-
-            snapshot_rows: list[dict] = []
-            for index in indices:
-                quote = quotes_map.get(index.fyers_symbol, {})
-                ltp = quote.get("ltp")
-                # Primary: API prev_close_price; Fallback: Redis snapshot
-                prev_close = quote.get("prev_close")
-                if prev_close is None:
-                    prev_close_raw = previous_close_map.get(index.symbol)
-                    if prev_close_raw is not None:
-                        prev_close = Decimal(str(prev_close_raw))
-                change = None
-                change_pct = None
-                if ltp is not None and prev_close is not None:
-                    change = ltp - prev_close
-                    if prev_close != 0:
-                        change_pct = (change / prev_close) * Decimal("100")
-                snapshot_rows.append(
-                    {
-                        "symbol": index.symbol,
-                        "name": index.name or index.symbol,
-                        "category": index.category,
-                        "fyers_symbol": index.fyers_symbol,
-                        "ltp": ltp,
-                        "previous_close": prev_close,
-                        "change": change,
-                        "change_pct": change_pct,
-                    }
-                )
-            await RuntimeIndexSnapshotService.save_intraday_snapshot(
+            return await cls.save_from_quotes_map(
                 captured_at=captured_at,
-                index_rows=snapshot_rows,
+                quotes_map=quotes_map,
+                indices=indices,
             )
-
-            cls._status.last_success_at = datetime.now(timezone.utc).isoformat()
-            cls._status.last_error = None
-            return {
-                "processed_indices": len(indices),
-                "snapshots_created": len(snapshot_rows),
-            }
         except Exception as error:
             cls._status.last_error = str(error)
             raise

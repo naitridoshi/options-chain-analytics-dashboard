@@ -78,8 +78,8 @@ def parse_fyers_error_code(error: Exception) -> Optional[int]:
     if fyers_code_match:
         return int(fyers_code_match.group(1))
 
-    # Check for Fyers error code in different format: "code": -300
-    fyers_code_match2 = re.search(r"'code': (-?\d+)", error_str)
+    # Check for Fyers error code in formats like: "code": -360 or 'code': -360
+    fyers_code_match2 = re.search(r"""['"]?code['"]?\s*:\s*(-?\d+)""", error_str)
     if fyers_code_match2:
         return int(fyers_code_match2.group(1))
 
@@ -130,6 +130,25 @@ def is_client_error(error: Exception, error_code: Optional[int] = None) -> bool:
     return False
 
 
+def is_daily_rate_limit_error(
+    error: Exception, error_code: Optional[int] = None
+) -> bool:
+    """Determine if the error indicates the daily API request quota is exhausted."""
+    error_str = str(error).lower()
+    return any(
+        msg in error_str
+        for msg in [
+            "requests/day",
+            "request/day",
+            "per day",
+            "daily limit",
+            "limit for the day",
+            "limit for today",
+            "day limit",
+        ]
+    )
+
+
 def is_rate_limit_error(error: Exception, error_code: Optional[int] = None) -> bool:
     """
     Determine if the error is a rate limit error.
@@ -148,8 +167,8 @@ def is_rate_limit_error(error: Exception, error_code: Optional[int] = None) -> b
     if code == 429:
         return True
 
-    # Fyers rate limit code (-1260: Request limit reached)
-    if code == -1260:
+    # Fyers rate limit codes (-360: Standard plan limit, -1260: Request limit reached)
+    if code in (-360, -1260):
         return True
 
     # Check for specific messages
@@ -161,6 +180,10 @@ def is_rate_limit_error(error: Exception, error_code: Optional[int] = None) -> b
             "request limit reached",
             "request limit",
             "rate limit reached",
+            "plan limit",
+            "requests/second",
+            "requests/minute",
+            "requests/day",
         ]
     ):
         return True
@@ -190,11 +213,15 @@ def should_retry_error(
         logger.error(f"Client error detected, skipping retry: {error}")
         return (False, 0)
 
-    # Check for rate limit errors - use longer delay
+    # Daily quota exhausted - retrying only wastes more requests
+    if is_daily_rate_limit_error(error, error_code):
+        logger.error(f"Daily rate limit reached, skipping retry: {error}")
+        return (False, 0)
+
+    # Check for rate limit errors - use longer delay so window resets
     if is_rate_limit_error(error, error_code):
         delay = config.get_exponential_backoff(attempt)
-        # Add extra delay for rate limits (minimum 2 seconds)
-        delay = min(max(delay, 2.0), config.max_delay)
+        delay = min(max(delay, 3.0), config.max_delay)
         logger.warning(
             f"Rate limit error, retrying in {delay:.2f}s (attempt {attempt}/{config.max_retries}): {error}"
         )
