@@ -2364,6 +2364,7 @@
       </div>
 
       <div id="dataStatus" class="status warn" style="display:none;"></div>
+      <div id="fyersRateLimitAlert" role="alert" style="display:none;margin:8px 14px;padding:8px 12px;border-radius:6px;font-size:12px;font-weight:600;line-height:1.4;border:1px solid rgba(251,191,36,0.55);background:rgba(251,191,36,0.12);color:#fde68a;"></div>
 
       <!-- Strategy, Movement & Breadth Cards Row -->
       <div class="strategy-movement-row">
@@ -3992,6 +3993,53 @@
     setInterval(refreshAdvanceDecline, 15000); // Refresh advance/decline every 15 seconds
 
     load();
+  </script>
+  <script>
+    (function () {
+      const el = document.getElementById("fyersRateLimitAlert");
+      if (!el) return;
+      function fmtIst(iso) {
+        if (!iso) return "--";
+        try {
+          return new Date(iso).toLocaleTimeString("en-IN", {
+            hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Kolkata"
+          }) + " IST";
+        } catch (e) { return iso; }
+      }
+      async function pollRateLimit() {
+        try {
+          const res = await fetch("/api/v1/fyers/rate-limit-status", { credentials: "include" });
+          if (!res.ok) return;
+          const body = await res.json();
+          const d = body && body.data;
+          if (!d || !d.is_rate_limited) {
+            el.style.display = "none";
+            return;
+          }
+          const calls = `${Number(d.daily_requests_today || 0).toLocaleString("en-IN")} / ${Number(d.daily_limit || 5000).toLocaleString("en-IN")}`;
+          const code = d.error_code != null ? `code ${d.error_code}` : "rate limit";
+          const scope = d.scope && d.scope !== "unknown" ? `, per ${d.scope}` : "";
+          const api = d.api_path ? ` on ${d.api_path}` : "";
+          const prefix = d.is_daily_limit
+            ? `CRITICAL: FYERS daily API limit reached (${code}${api}). Recording paused until quota resets.`
+            : `WARNING: FYERS rate limit hit (${code}${scope}${api}).`;
+          el.textContent = `${prefix} | Calls today: ${calls} | Hits today: ${d.hit_count_today || 0} | Last hit: ${fmtIst(d.last_hit_at)}`;
+          el.title = d.error_message || "";
+          if (d.is_daily_limit) {
+            el.style.borderColor = "rgba(239,68,68,0.7)";
+            el.style.background = "rgba(239,68,68,0.16)";
+            el.style.color = "#fecaca";
+          } else {
+            el.style.borderColor = "rgba(251,191,36,0.55)";
+            el.style.background = "rgba(251,191,36,0.12)";
+            el.style.color = "#fde68a";
+          }
+          el.style.display = "block";
+        } catch (e) {}
+      }
+      pollRateLimit();
+      setInterval(pollRateLimit, 15000);
+    })();
   </script>
 </body>
 </html>

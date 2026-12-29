@@ -7,6 +7,8 @@ from libs.utils.db.redis.src.keys import (
     constituent_intraday_snapshot_key,
     constituent_intraday_timeline_key,
     constituent_intraday_trade_dates_key,
+    fyers_daily_api_count_key,
+    fyers_rate_limit_status_key,
     fyers_token_key,
     index_intraday_latest_snapshot_pointer_key,
     index_intraday_snapshot_key,
@@ -35,6 +37,7 @@ from libs.utils.db.redis.src.lock import (
 )
 from libs.utils.db.redis.src.runtime_store import (
     RedisConstituentSnapshotStore,
+    RedisFyersRateLimitStore,
     RedisIndexSnapshotStore,
     RedisLiveAppStatusStore,
     RedisLiveMarketStore,
@@ -53,6 +56,7 @@ __all__ = [
     "RedisLockHandle",
     "RedisLockManager",
     "RedisTokenStore",
+    "RedisFyersRateLimitStore",
     "RedisLiveMarketStore",
     "RedisLiveAppStatusStore",
     "RedisOptionChainSnapshotStore",
@@ -64,6 +68,8 @@ __all__ = [
     "RedisWebSocketTicketStore",
     "RedisWeeklyCloseStore",
     "fyers_token_key",
+    "fyers_rate_limit_status_key",
+    "fyers_daily_api_count_key",
     "intraday_latest_snapshot_pointer_key",
     "intraday_snapshot_key",
     "intraday_trade_dates_key",

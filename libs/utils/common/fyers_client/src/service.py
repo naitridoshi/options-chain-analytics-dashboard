@@ -1,28 +1,181 @@
 import asyncio
 import os
+from collections import deque
 from datetime import datetime, timezone
 from decimal import Decimal
+from time import monotonic
+from zoneinfo import ZoneInfo
 
 import httpx
 from fyers_apiv3 import fyersModel
 
 from libs.utils.common.custom_logger.src import CustomLogger
 from libs.utils.common.fyers_client.src.helpers import sha256_hexdigest
+from libs.utils.common.retry_mechanism.src import (
+    is_daily_rate_limit_error,
+    is_rate_limit_error,
+    parse_fyers_error_code,
+)
 from libs.utils.common.runtime_store.src import RuntimeTokenService
 from libs.utils.config.src.fyers import (
     FYERS_APP_ID,
     FYERS_LOG_PATH,
+    FYERS_MAX_REQUESTS_PER_DAY,
+    FYERS_MAX_REQUESTS_PER_MINUTE,
+    FYERS_MAX_REQUESTS_PER_SECOND,
+    FYERS_RATE_LIMIT_ALERT_WINDOW_SECONDS,
     FYERS_REDIRECT_URI,
     FYERS_SECRET_KEY,
 )
+from libs.utils.db.redis.src import RedisFyersRateLimitStore
 
+IST = ZoneInfo("Asia/Kolkata")
 log = CustomLogger("FyersClientService")
 logger, listener = log.get_logger()
 listener.start()
 
 
+def _detect_rate_limit_scope(message: str) -> str:
+    msg = message.lower()
+    if any(
+        k in msg
+        for k in (
+            "requests/day",
+            "request/day",
+            "per day",
+            "daily limit",
+            "limit for the day",
+            "limit for today",
+            "day limit",
+        )
+    ):
+        return "day"
+    if any(k in msg for k in ("requests/minute", "request/minute", "per minute")):
+        return "minute"
+    if any(k in msg for k in ("requests/second", "request/second", "per second")):
+        return "second"
+    return "unknown"
+
+
 class FyersClientService:
     API_BASE = "https://api-t1.fyers.in"
+
+    _rate_limit_lock: asyncio.Lock | None = None
+    _rate_limit_lock_loop: asyncio.AbstractEventLoop | None = None
+    _request_timestamps: deque[float] = deque()
+    _daily_prev_close_cache: dict[tuple[str, str], Decimal] = {}
+
+    @classmethod
+    def _today_ist_str(cls) -> str:
+        return datetime.now(IST).date().isoformat()
+
+    @classmethod
+    def _get_rate_limit_lock(cls) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if cls._rate_limit_lock is None or cls._rate_limit_lock_loop is not loop:
+            cls._rate_limit_lock = asyncio.Lock()
+            cls._rate_limit_lock_loop = loop
+        return cls._rate_limit_lock
+
+    @classmethod
+    async def _acquire_rate_limit_slot(cls) -> None:
+        """Throttle outgoing FYERS REST requests to stay within per-sec & per-min plan limits."""
+        lock = cls._get_rate_limit_lock()
+        async with lock:
+            while True:
+                now = monotonic()
+                # Drop timestamps older than 60s
+                while (
+                    cls._request_timestamps and now - cls._request_timestamps[0] >= 60.0
+                ):
+                    cls._request_timestamps.popleft()
+
+                wait_for = 0.0
+                # Check per-minute window
+                if len(cls._request_timestamps) >= FYERS_MAX_REQUESTS_PER_MINUTE:
+                    wait_for = max(
+                        wait_for, 60.0 - (now - cls._request_timestamps[0]) + 0.05
+                    )
+
+                # Check per-second window
+                sec_cutoff = now - 1.0
+                sec_timestamps = [t for t in cls._request_timestamps if t > sec_cutoff]
+                if len(sec_timestamps) >= FYERS_MAX_REQUESTS_PER_SECOND:
+                    wait_for = max(wait_for, 1.0 - (now - sec_timestamps[0]) + 0.05)
+
+                if wait_for <= 0.0:
+                    cls._request_timestamps.append(now)
+                    return
+
+                await asyncio.sleep(wait_for)
+
+    @classmethod
+    async def _record_api_call(cls) -> None:
+        try:
+            await RedisFyersRateLimitStore.increment_api_count(cls._today_ist_str())
+        except Exception as error:
+            logger.debug(f"Failed to increment FYERS daily API count: {error}")
+
+    @classmethod
+    async def _check_and_record_rate_limit(
+        cls, response: dict, *, api_path: str
+    ) -> None:
+        if not isinstance(response, dict) or response.get("s") != "error":
+            return
+        err_text = str(response)
+        err_code = parse_fyers_error_code(ValueError(err_text))
+        if not (
+            is_rate_limit_error(ValueError(err_text), err_code)
+            or is_daily_rate_limit_error(ValueError(err_text), err_code)
+        ):
+            return
+
+        err_msg = str(response.get("message") or response.get("errmsg") or err_text)
+        scope = _detect_rate_limit_scope(err_msg)
+        logger.warning(
+            f"FYERS rate limit hit - api: {api_path} - code: {err_code} - scope: {scope} - message: {err_msg}"
+        )
+        try:
+            await RedisFyersRateLimitStore.record_rate_limit_hit(
+                trade_date=cls._today_ist_str(),
+                error_code=err_code,
+                error_message=err_msg,
+                scope=scope,
+                api_path=api_path,
+                daily_limit=FYERS_MAX_REQUESTS_PER_DAY,
+            )
+        except Exception as error:
+            logger.debug(f"Failed to record FYERS rate limit hit in Redis: {error}")
+
+    @classmethod
+    async def get_rate_limit_status(cls) -> dict:
+        return await RedisFyersRateLimitStore.get_status(
+            trade_date=cls._today_ist_str(),
+            daily_limit=FYERS_MAX_REQUESTS_PER_DAY,
+            alert_window_seconds=FYERS_RATE_LIMIT_ALERT_WINDOW_SECONDS,
+        )
+
+    @classmethod
+    async def get_cached_prev_close(cls, *, symbol: str) -> Decimal | None:
+        """Return official prev_close_price cached once per trading day per symbol."""
+        today = cls._today_ist_str()
+        cache_key = (today, symbol)
+        cached = cls._daily_prev_close_cache.get(cache_key)
+        if cached is not None and cached != 0:
+            return cached
+
+        # Prune stale previous-day entries
+        stale_keys = [k for k in cls._daily_prev_close_cache if k[0] != today]
+        for k in stale_keys:
+            cls._daily_prev_close_cache.pop(k, None)
+
+        quotes_map = await cls.fetch_quotes_batch_with_prev_close(symbols=[symbol])
+        quote = quotes_map.get(symbol) or {}
+        prev_close = quote.get("prev_close")
+        if prev_close is not None and prev_close != 0:
+            cls._daily_prev_close_cache[cache_key] = prev_close
+            return prev_close
+        return None
 
     @classmethod
     async def get_valid_access_token(cls) -> str:
@@ -82,10 +235,13 @@ class FyersClientService:
         if timestamp:
             payload["timestamp"] = timestamp
 
+        await cls._acquire_rate_limit_slot()
+        await cls._record_api_call()
         response = await asyncio.to_thread(model.optionchain, payload)
         if not isinstance(response, dict):
             raise ValueError("FYERS optionchain response is not a dictionary")
         if response.get("s") == "error":
+            await cls._check_and_record_rate_limit(response, api_path="/optionchain")
             raise ValueError(f"FYERS optionchain failed: {response}")
         return response
 
@@ -131,10 +287,13 @@ class FyersClientService:
         )
         # FYERS quotes API expects format like: NSE:SBIN-EQ
         payload = {"symbols": symbol}
+        await cls._acquire_rate_limit_slot()
+        await cls._record_api_call()
         response = await asyncio.to_thread(model.quotes, payload)
         if not isinstance(response, dict):
             raise ValueError("FYERS quotes response is not a dictionary")
         if response.get("s") == "error":
+            await cls._check_and_record_rate_limit(response, api_path="/quotes")
             raise ValueError(f"FYERS quotes failed: {response}")
         return cls._extract_quote_ltp(response)
 
@@ -190,10 +349,13 @@ class FyersClientService:
             log_path=FYERS_LOG_PATH,
         )
         payload = {"symbols": ",".join(symbols)}
+        await cls._acquire_rate_limit_slot()
+        await cls._record_api_call()
         response = await asyncio.to_thread(model.quotes, payload)
         if not isinstance(response, dict):
             raise ValueError("FYERS quotes response is not a dictionary")
         if response.get("s") == "error":
+            await cls._check_and_record_rate_limit(response, api_path="/quotes")
             raise ValueError(f"FYERS quotes failed: {response}")
         return cls._extract_batch_ltps(response, symbols)
 
@@ -253,10 +415,13 @@ class FyersClientService:
             log_path=FYERS_LOG_PATH,
         )
         payload = {"symbols": ",".join(symbols)}
+        await cls._acquire_rate_limit_slot()
+        await cls._record_api_call()
         response = await asyncio.to_thread(model.quotes, payload)
         if not isinstance(response, dict):
             raise ValueError("FYERS quotes response is not a dictionary")
         if response.get("s") == "error":
+            await cls._check_and_record_rate_limit(response, api_path="/quotes")
             raise ValueError(f"FYERS quotes failed: {response}")
         return cls._extract_batch_with_prev_close(response, symbols)
 

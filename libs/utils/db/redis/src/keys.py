@@ -21,6 +21,14 @@ def fyers_token_key(token_date: date) -> str:
     return _join("fyers", "token", token_date.isoformat())
 
 
+def fyers_rate_limit_status_key() -> str:
+    return _join("fyers", "rate-limit", "status")
+
+
+def fyers_daily_api_count_key(trade_date: str) -> str:
+    return _join("fyers", "api-count", trade_date)
+
+
 def live_symbol_key(symbol: str) -> str:
     return _join("live", "symbol", symbol)
 

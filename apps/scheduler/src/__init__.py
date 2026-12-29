@@ -5,14 +5,8 @@ import sys
 from apps.scheduler.platform.modules.index_constituent.src import (
     constituent_snapshot_scheduler,
 )
-from apps.scheduler.platform.modules.index_snapshot.src import (
-    index_snapshot_scheduler,
-)
 from apps.scheduler.platform.modules.option_chain_snapshot.src import (
     snapshot_scheduler,
-)
-from apps.scheduler.platform.modules.script_snapshot.src import (
-    script_snapshot_scheduler,
 )
 from libs.utils.common.custom_logger.src import CustomLogger
 from libs.utils.db.redis.src.client import redis_client_manager
@@ -51,18 +45,16 @@ async def run_scheduler() -> None:
                     )
                     await asyncio.sleep(10)
 
+    # ConstituentSnapshot now runs the unified single-pass /quotes fetch for
+    # all unique constituents, F&O scripts, and indices (16 calls instead of 29).
     schedulers = [
         ("OptionChainSnapshot", snapshot_scheduler),
-        ("ScriptSnapshot", script_snapshot_scheduler),
-        ("IndexSnapshot", index_snapshot_scheduler),
-        ("ConstituentSnapshot", constituent_snapshot_scheduler),
+        ("UnifiedMarketQuotes", constituent_snapshot_scheduler),
     ]
     await asyncio.gather(*[_start_single(name, sched) for name, sched in schedulers])
     try:
         await stop_event.wait()
     finally:
         snapshot_scheduler.stop()
-        script_snapshot_scheduler.stop()
-        index_snapshot_scheduler.stop()
         constituent_snapshot_scheduler.stop()
         await redis_client_manager.close()

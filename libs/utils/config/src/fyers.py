@@ -54,3 +54,18 @@ COI_LIVE_STRIKE_COUNT = int(config.get("COI_LIVE_STRIKE_COUNT", 4))
 COI_LIVE_START_HOUR = int(config.get("COI_LIVE_START_HOUR", 9))
 COI_LIVE_START_MINUTE = int(config.get("COI_LIVE_START_MINUTE", 15))
 COI_LIVE_INTERVAL_MINUTES = int(config.get("COI_LIVE_INTERVAL_MINUTES", 5))
+
+# FYERS API rate limiting (defaults sized safely for the free Standard plan: 5/s, 50/min, 5000/day, 50 symbols/req)
+FYERS_MAX_REQUESTS_PER_SECOND = max(
+    1, int(config.get("FYERS_MAX_REQUESTS_PER_SECOND", 3))
+)
+FYERS_MAX_REQUESTS_PER_MINUTE = max(
+    1, int(config.get("FYERS_MAX_REQUESTS_PER_MINUTE", 40))
+)
+FYERS_MAX_REQUESTS_PER_DAY = max(1, int(config.get("FYERS_MAX_REQUESTS_PER_DAY", 5000)))
+FYERS_QUOTES_BATCH_SIZE = max(
+    1, min(50, int(config.get("FYERS_QUOTES_BATCH_SIZE", 50)))
+)
+FYERS_RATE_LIMIT_ALERT_WINDOW_SECONDS = max(
+    30, int(config.get("FYERS_RATE_LIMIT_ALERT_WINDOW_SECONDS", 300))
+)

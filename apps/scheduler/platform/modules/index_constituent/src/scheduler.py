@@ -58,12 +58,14 @@ class ConstituentSnapshotScheduler:
                     f"{MARKET_CLOSE_HOUR:02d}:{MARKET_CLOSE_MINUTE:02d}",
                 )
                 return
-            result = await ConstituentSnapshotService.capture_for_all_constituents()
+            result = await ConstituentSnapshotService.capture_all_market_quotes()
             tick_status = "completed"
             logger.info(
-                "Constituent scheduler tick completed - "
-                f"processed: {result.get('processed_constituents')}, "
-                f"snapshots: {result.get('snapshots_created')}"
+                "Unified market quotes tick completed - "
+                f"constituents: {result.get('snapshots_created')}, "
+                f"scripts: {result.get('scripts_saved')}, "
+                f"indices: {result.get('indices_saved')}, "
+                f"failed_symbols: {result.get('failed_symbols')}"
             )
         except Exception:
             tick_status = "failed"
